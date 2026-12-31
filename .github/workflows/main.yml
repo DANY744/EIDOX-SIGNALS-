@@ -1,0 +1,405 @@
+name: eidox-signals
+
+# Runs on GitHub's servers every 15 minutes, whether or not his phone is on.
+# The Python below is the whole scanner; there is no other file to keep.
+
+on:
+  schedule:
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: eidox-signals
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: scan
+        env:
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check requests
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          # Eidox signal scanner - scheduled version of the Colab loop.
+          # Indicators and signal rules are copied unchanged from the Colab cell so the
+          # alerts match what Mohammed already sees today.
+
+          import datetime as dt
+          import json
+          import os
+          import sys
+          import time
+
+          import requests
+
+          SYMBOLS = ["XAU/USD", "EUR/USD", "GBP/USD", "AAPL", "MSFT"]
+          INTERVAL = "15min"
+          SIZE = 200
+          PAUSE_SECONDS = 3
+          STATE_PATH = "state.json"
+          MANUAL = os.environ.get("MANUAL", "0").strip() == "1"
+
+          NAMES = {
+              "XAU/USD": "الذهب",
+              "EUR/USD": "يورو/دولار",
+              "GBP/USD": "استرليني/دولار",
+              "AAPL": "آبل",
+              "MSFT": "مايكروسوفت",
+          }
+          SIG_AR = {"LONG": "شراء", "SHORT": "بيع", "NONE": "محايد"}
+
+          API_KEY = os.environ.get("TWELVEDATA_API_KEY", "").strip()
+          TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+
+          def clean(text):
+              """Remove anything secret before it reaches the log."""
+              out = str(text)
+              for secret in (API_KEY, TG_TOKEN):
+                  if secret:
+                      out = out.replace(secret, "***")
+              return out
+
+
+          def local_now():
+              utc = dt.datetime.now(dt.timezone.utc)
+              try:
+                  from zoneinfo import ZoneInfo
+
+                  return utc, utc.astimezone(ZoneInfo("Africa/Cairo"))
+              except Exception:
+                  return utc, utc.astimezone(dt.timezone(dt.timedelta(hours=2)))
+
+
+          def ema(vals, period):
+              out = [None] * len(vals)
+              if len(vals) < period:
+                  return out
+              seed = sum(vals[:period]) / period
+              out[period - 1] = seed
+              k = 2.0 / (period + 1)
+              prev = seed
+              for i in range(period, len(vals)):
+                  prev = vals[i] * k + prev * (1 - k)
+                  out[i] = prev
+              return out
+
+
+          def rsi(vals, period=14):
+              out = [None] * len(vals)
+              if len(vals) < period + 1:
+                  return out
+              g = 0.0
+              l = 0.0
+              for i in range(1, period + 1):
+                  ch = vals[i] - vals[i - 1]
+                  if ch > 0:
+                      g += ch
+                  else:
+                      l += -ch
+              ag = g / period
+              al = l / period
+
+              def val(a, b):
+                  if b == 0:
+                      return 100.0 if a > 0 else 50.0
+                  return 100 - 100 / (1 + a / b)
+
+              out[period] = val(ag, al)
+              for i in range(period + 1, len(vals)):
+                  ch = vals[i] - vals[i - 1]
+                  gain = ch if ch > 0 else 0.0
+                  loss = -ch if ch < 0 else 0.0
+                  ag = (ag * (period - 1) + gain) / period
+                  al = (al * (period - 1) + loss) / period
+                  out[i] = val(ag, al)
+              return out
+
+
+          def macd(vals, fast=12, slow=26, sig=9):
+              ef = ema(vals, fast)
+              es = ema(vals, slow)
+              line = [None] * len(vals)
+              for i in range(len(vals)):
+                  if ef[i] is not None and es[i] is not None:
+                      line[i] = ef[i] - es[i]
+              start = next((i for i, v in enumerate(line) if v is not None), None)
+              sl = [None] * len(vals)
+              if start is not None:
+                  sub = [v for v in line[start:] if v is not None]
+                  ss = ema(sub, sig)
+                  for off, v in enumerate(ss):
+                      sl[start + off] = v
+              return line, sl
+
+
+          def fetch(sym):
+              try:
+                  r = requests.get(
+                      "https://api.twelvedata.com/time_series",
+                      params={
+                          "symbol": sym,
+                          "interval": INTERVAL,
+                          "outputsize": SIZE,
+                          "apikey": API_KEY,
+                          "order": "ASC",
+                      },
+                      timeout=30,
+                  )
+              except Exception as e:
+                  return None, "network " + type(e).__name__
+              try:
+                  d = r.json()
+              except Exception:
+                  return None, "http %s (not json)" % r.status_code
+              if not isinstance(d, dict):
+                  return None, "unexpected reply"
+              if d.get("status") == "error":
+                  return None, str(d.get("message", "error"))[:120]
+              values = d.get("values") or []
+              if len(values) < 60:
+                  return None, "only %d bars" % len(values)
+              try:
+                  return [
+                      {"high": float(x["high"]), "low": float(x["low"]), "close": float(x["close"])}
+                      for x in values
+                  ], None
+              except Exception:
+                  return None, "bad bar data"
+
+
+          def signal_of(closes):
+              e20 = ema(closes, 20)[-1]
+              e50 = ema(closes, 50)[-1]
+              rs = rsi(closes)[-1]
+              line, sig_line = macd(closes)
+              ml = line[-1]
+              ms = sig_line[-1]
+              if None in (e20, e50, rs, ml, ms):
+                  return None, None
+              if e20 > e50 and 50 <= rs <= 68 and ml > ms:
+                  sig = "LONG"
+              elif e20 < e50 and 32 <= rs <= 50 and ml < ms:
+                  sig = "SHORT"
+              else:
+                  sig = "NONE"
+              return sig, {"price": closes[-1], "rsi": rs, "ema20": e20, "ema50": e50, "macd": ml, "signal": ms}
+
+
+          def num(x):
+              if x is None:
+                  return "-"
+              if abs(x) >= 10:
+                  return "%.2f" % x
+              return "%.4f" % x
+
+
+          def tg_send(text):
+              url = "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage"
+              try:
+                  r = requests.post(
+                      url,
+                      data={
+                          "chat_id": TG_CHAT,
+                          "text": text,
+                          "parse_mode": "HTML",
+                          "disable_web_page_preview": "true",
+                      },
+                      timeout=30,
+                  )
+              except Exception as e:
+                  print("telegram: network", type(e).__name__)
+                  return False
+              if r.status_code == 200:
+                  return True
+              detail = ""
+              try:
+                  detail = str(r.json().get("description", ""))[:200]
+              except Exception:
+                  detail = str(getattr(r, "text", ""))[:200]
+              print("telegram:", r.status_code, clean(detail))
+              return False
+
+
+          def alert_text(sym, sig, row, local):
+              return "\n".join(
+                  [
+                      "<b>إشارة %s (%s)</b>" % (SIG_AR[sig], sig),
+                      "%s — %s" % (sym, NAMES.get(sym, "")),
+                      "السعر: %s" % num(row["price"]),
+                      "RSI: %.1f" % row["rsi"],
+                      "EMA20: %s" % num(row["ema20"]),
+                      "EMA50: %s" % num(row["ema50"]),
+                      "القاهرة: %s" % local.strftime("%Y-%m-%d %H:%M"),
+                  ]
+              )
+
+
+          def gone_text(sym, old, row, local):
+              return "\n".join(
+                  [
+                      "<b>اختفت الإشارة</b>",
+                      "%s — %s" % (sym, NAMES.get(sym, "")),
+                      "كانت %s وبقت محايد" % SIG_AR.get(old, old),
+                      "السعر: %s" % num(row["price"]),
+                      "القاهرة: %s" % local.strftime("%Y-%m-%d %H:%M"),
+                  ]
+              )
+
+
+          def summary_text(rows, errors, local):
+              lines = [
+                  "<b>الفحص اشتغل تمام</b>",
+                  "%s (القاهرة)" % local.strftime("%Y-%m-%d %H:%M"),
+                  "",
+                  "<pre>",
+                  "الرمز    | الإشارة | السعر   | RSI",
+              ]
+              for sym in SYMBOLS:
+                  if sym in rows:
+                      r = rows[sym]
+                      lines.append(
+                          "%-8s | %-7s | %-7s | %.1f"
+                          % (sym, SIG_AR[r["signal"]], num(r["price"]), r["rsi"])
+                      )
+                  elif sym in errors:
+                      lines.append("%-8s | خطأ في البيانات" % sym)
+              lines.append("</pre>")
+              if errors:
+                  lines.append("")
+                  for sym, err in errors.items():
+                      lines.append("%s: %s" % (sym, clean(err)[:80]))
+              return "\n".join(lines)
+
+
+          def load_state():
+              if not os.path.exists(STATE_PATH):
+                  return {}
+              try:
+                  with open(STATE_PATH, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  return data if isinstance(data, dict) else {}
+              except Exception as e:
+                  print("state: unreadable, starting fresh (" + type(e).__name__ + ")")
+                  return {}
+
+
+          def main():
+              missing = [
+                  name
+                  for name, value in (
+                      ("TWELVEDATA_API_KEY", API_KEY),
+                      ("TELEGRAM_BOT_TOKEN", TG_TOKEN),
+                      ("TELEGRAM_CHAT_ID", TG_CHAT),
+                  )
+                  if not value
+              ]
+              if missing:
+                  print("missing secret(s): " + ", ".join(missing))
+                  print("add them under Settings > Secrets and variables > Actions")
+                  return 1
+
+              utc, local = local_now()
+              print("run at %s UTC / %s Cairo" % (utc.strftime("%Y-%m-%d %H:%M"), local.strftime("%H:%M")))
+
+              state = load_state()
+              prev_signals = state.get("signals") or {}
+              rows = {}
+              errors = {}
+              outgoing = []
+              send_failed = False
+
+              for index, sym in enumerate(SYMBOLS):
+                  if index:
+                      time.sleep(PAUSE_SECONDS)
+                  bars, err = fetch(sym)
+                  if err:
+                      errors[sym] = err
+                      print(sym, "error:", clean(err))
+                      continue
+                  closes = [b["close"] for b in bars]
+                  sig, row = signal_of(closes)
+                  if sig is None:
+                      errors[sym] = "not enough data"
+                      print(sym, "not enough data")
+                      continue
+                  rows[sym] = dict(row, signal=sig)
+                  old = prev_signals.get(sym)
+                  print(
+                      "%s %s price %s rsi %.1f ema20 %s ema50 %s"
+                      % (sym, sig, num(row["price"]), row["rsi"], num(row["ema20"]), num(row["ema50"]))
+                  )
+                  if sig != "NONE" and sig != old:
+                      outgoing.append(alert_text(sym, sig, row, local))
+                  elif sig == "NONE" and old in ("LONG", "SHORT"):
+                      outgoing.append(gone_text(sym, old, row, local))
+
+              if MANUAL:
+                  tg_send(summary_text(rows, errors, local))
+
+              for message in outgoing:
+                  if not tg_send(message):
+                      send_failed = True
+                  time.sleep(1)
+
+              print("alerts sent:", len(outgoing))
+
+              new_signals = dict(prev_signals)
+              for sym, row in rows.items():
+                  new_signals[sym] = row["signal"]
+
+              today = local.date()
+              heartbeat = str(state.get("heartbeat") or "")
+              keep = heartbeat
+              try:
+                  if not heartbeat or (today - dt.date.fromisoformat(heartbeat)).days >= 6:
+                      keep = today.isoformat()
+              except Exception:
+                  keep = today.isoformat()
+
+              new_state = {"signals": new_signals, "heartbeat": keep, "updated": utc.strftime("%Y-%m-%dT%H:%M:%SZ")}
+              with open(STATE_PATH, "w", encoding="utf-8") as f:
+                  json.dump(new_state, f, ensure_ascii=False, indent=1, sort_keys=True)
+                  f.write("\n")
+
+              if not rows:
+                  print("no symbol returned data this run")
+                  return 1
+              if send_failed:
+                  print("telegram refused at least one message")
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception as exc:  # noqa: BLE001
+                  print("fatal:", clean(type(exc).__name__ + ": " + str(exc))[:400])
+                  sys.exit(1)
+          PYEOF
+
+      - name: save state
+        if: always()
+        run: |
+          git config user.name "eidox-signals"
+          git config user.email "eidox-signals@users.noreply.github.com"
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git add state.json
+            git commit -m "state $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
