@@ -3,9 +3,9 @@
  "signals": {
   "AAPL": "NONE",
   "EUR/USD": "NONE",
-  "GBP/USD": "SHORT",
+  "GBP/USD": "NONE",
   "MSFT": "NONE",
   "XAU/USD": "NONE"
  },
- "updated": "2027-01-01T08:01:59Z"
+ "updated": "2027-01-01T16:36:20Z"
 }
