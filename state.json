@@ -2,10 +2,10 @@
  "heartbeat": "2026-12-31",
  "signals": {
   "AAPL": "NONE",
-  "EUR/USD": "LONG",
-  "GBP/USD": "NONE",
+  "EUR/USD": "SHORT",
+  "GBP/USD": "SHORT",
   "MSFT": "NONE",
   "XAU/USD": "LONG"
  },
- "updated": "2027-01-01T22:28:36Z"
+ "updated": "2027-01-02T02:53:19Z"
 }
